@@ -4,7 +4,7 @@ set -eo pipefail
 echo ".........----------------#################._.-.-BASE SETUP & CONTAINERD-.-._.#################----------------........."
 rm -f /etc/apt/sources.list.d/kubernetes.list
 apt-get update
-apt-get install -y apt-transport-https ca-certificates curl gpg vim build-essential jq python3-pip containerd
+apt-get install -y apt-transport-https ca-certificates curl gpg vim build-essential jq python3-pip conntrack containerd
 
 # Configure containerd with systemd cgroup driver
 mkdir -p /etc/containerd
@@ -45,8 +45,9 @@ apt-get install -y kubelet kubeadm kubectl
 apt-mark hold kubelet kubeadm kubectl
 systemctl enable --now kubelet
 
-kubeadm reset -f || true
-kubeadm init --pod-network-cidr=10.244.0.0/16 --skip-token-print
+if [ ! -f /etc/kubernetes/admin.conf ]; then
+  kubeadm init --pod-network-cidr=10.244.0.0/16 --skip-token-print
+fi
 
 # Configure kubeconfig for both root and your login user
 mkdir -p /root/.kube
@@ -80,19 +81,17 @@ update-java-alternatives -s temurin-21-jdk-amd64 || true
 java -version
 mvn -v
 
-echo ".........----------------#################._.-.-DOCKER & JENKINS-.-._.#################----------------........."
+echo ".........----------------#################._.-.-JENKINS (DOCKER)-.-._.#################----------------........."
 apt-get install -y docker.io fontconfig wget
 systemctl enable --now docker
+mkdir -p /var/jenkins_home
+chown -R 1000:1000 /var/jenkins_home
 
-curl -fsSL https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key \
-  -o /etc/apt/keyrings/jenkins-keyring.asc
-echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/" \
-  > /etc/apt/sources.list.d/jenkins.list
-
-apt-get update
-apt-get install -y jenkins
-usermod -aG docker jenkins
-systemctl enable --now jenkins
-systemctl restart jenkins
+docker rm -f jenkins 2>/dev/null || true
+docker run -d --name jenkins --restart unless-stopped \
+  -p 8080:8080 -p 50000:50000 \
+  -v /var/jenkins_home:/var/jenkins_home \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  jenkins/jenkins:lts-jdk21
 
 echo ".........----------------#################._.-.-COMPLETED-.-._.#################----------------........."
