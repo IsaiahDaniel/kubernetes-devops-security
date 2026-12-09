@@ -1,5 +1,11 @@
 # kubernetes-devops-security
 
+## Java Requirement
+
+The Java application and container runtime require Java 25. Build it with JDK 25:
+
+`mvn clean test`
+
 ## Fork and Clone this Repo
 
 ## Clone to Desktop and VM
