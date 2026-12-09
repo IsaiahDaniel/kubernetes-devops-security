@@ -1,97 +1,61 @@
 #!/bin/bash
+
 set -eo pipefail
 
-echo ".........----------------#################._.-.-BASE SETUP & CONTAINERD-.-._.#################----------------........."
-rm -f /etc/apt/sources.list.d/kubernetes.list
-apt-get update
-apt-get install -y apt-transport-https ca-certificates curl gpg vim build-essential jq python3-pip conntrack containerd
+JENKINS_URL="http://localhost:8080"
+JENKINS_USER="easy_daniels"
 
-# Configure containerd with systemd cgroup driver
-mkdir -p /etc/containerd
-containerd config default > /etc/containerd/config.toml
-sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
-systemctl restart containerd
-systemctl enable containerd
+COOKIE_JAR=$(mktemp)
+trap 'rm -f "$COOKIE_JAR"' EXIT
 
-# Kernel modules & sysctl required for Kubernetes networking
-cat <<EOF > /etc/modules-load.d/k8s.conf
-overlay
-br_netfilter
-EOF
-modprobe overlay
-modprobe br_netfilter
+echo "Getting Jenkins CSRF crumb..."
 
-cat <<EOF > /etc/sysctl.d/k8s.conf
-net.bridge.bridge-nf-call-iptables  = 1
-net.bridge.bridge-nf-call-ip6tables = 1
-net.ipv4.ip_forward                 = 1
-EOF
-sysctl --system
 
-# Disable swap (required by kubelet)
-swapoff -a
-sed -i '/ swap / s/^/#/' /etc/fstab
 
-echo ".........----------------#################._.-.-KUBERNETES (v1.31)-.-._.#################----------------........."
-KUBE_MINOR=v1.31
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://pkgs.k8s.io/core:/stable:/${KUBE_MINOR}/deb/Release.key \
-  | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${KUBE_MINOR}/deb/ /" \
-  > /etc/apt/sources.list.d/kubernetes.list
+CRUMB_RESPONSE=$(curl -fsS \
+    --cookie-jar "$COOKIE_JAR" \
+    -u "$JENKINS_USER" \
+    "$JENKINS_URL/crumbIssuer/api/json")
 
-apt-get update
-apt-get install -y kubelet kubeadm kubectl
-apt-mark hold kubelet kubeadm kubectl
-systemctl enable --now kubelet
+JENKINS_CRUMB=$(echo "$CRUMB_RESPONSE" | jq -er '.crumb')
 
-if [ ! -f /etc/kubernetes/admin.conf ]; then
-  kubeadm init --pod-network-cidr=10.244.0.0/16 --skip-token-print
-fi
+echo "CSRF crumb retrieved."
 
-# Configure kubeconfig for both root and your login user
-mkdir -p /root/.kube
-cp -f /etc/kubernetes/admin.conf /root/.kube/config
+echo "Generating API token..."
 
-if [ -n "${SUDO_USER:-}" ]; then
-  USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
-  mkdir -p "$USER_HOME/.kube"
-  cp -f /etc/kubernetes/admin.conf "$USER_HOME/.kube/config"
-  chown -R "$SUDO_USER:$SUDO_USER" "$USER_HOME/.kube"
-fi
+# TOKEN_RESPONSE=$(curl -fsS -X POST \
+#     -H "Jenkins-Crumb:$JENKINS_CRUMB" \
+#     --cookie "$COOKIE_JAR" \
+#     -u "$JENKINS_USER" \
+#     "$JENKINS_URL/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken?newTokenName=plugin-installer")
 
-# Install Flannel CNI plugin
-kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+TOKEN_RESPONSE=$(curl -fsS -X POST \
+    -H "Jenkins-Crumb:$JENKINS_CRUMB" \
+    --cookie "$COOKIE_JAR" \
+    -u "$JENKINS_USER" \
+    "$JENKINS_URL/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken?newTokenName=plugin-installer")
 
-# Untaint control-plane node so workloads can schedule on this single-node VM
-NODE_NAME=$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes -o jsonpath='{.items[0].metadata.name}')
-kubectl --kubeconfig=/etc/kubernetes/admin.conf taint nodes "$NODE_NAME" node-role.kubernetes.io/control-plane:NoSchedule- || true
-kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes -o wide
+echo "API token generated."
 
-echo ".........----------------#################._.-.-JAVA 21 & MAVEN-.-._.#################----------------........."
-curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public \
-  | gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/adoptium.gpg
-. /etc/os-release
-echo "deb https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" \
-  > /etc/apt/sources.list.d/adoptium.list
+echo "API token generated."
 
-apt-get update
-apt-get install -y temurin-21-jdk maven
-update-java-alternatives -s temurin-21-jdk-amd64 || true
-java -version
-mvn -v
+echo "Installing plugins..."
 
-echo ".........----------------#################._.-.-JENKINS (DOCKER)-.-._.#################----------------........."
-apt-get install -y docker.io fontconfig wget
-systemctl enable --now docker
-mkdir -p /var/jenkins_home
-chown -R 1000:1000 /var/jenkins_home
+while IFS= read -r plugin || [[ -n "$plugin" ]]; do
 
-docker rm -f jenkins 2>/dev/null || true
-docker run -d --name jenkins --restart unless-stopped \
-  -p 8080:8080 -p 50000:50000 \
-  -v /var/jenkins_home:/var/jenkins_home \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  jenkins/jenkins:lts-jdk21
+    [[ -z "$plugin" || "$plugin" =~ ^# ]] && continue
 
-echo ".........----------------#################._.-.-COMPLETED-.-._.#################----------------........."
+    echo "........Installing ${plugin} .."
+
+    curl -fsS -X POST \
+        --data "<jenkins><install plugin='${plugin}' /></jenkins>" \
+        -H 'Content-Type: text/xml' \
+        "$JENKINS_URL/pluginManager/installNecessaryPlugins" \
+        --user "$JENKINS_USER:$JENKINS_TOKEN"
+
+    echo "Installation request sent for $plugin"
+
+done < plugins.txt
+
+echo "Plugin installation requests completed."
+echo "Check Jenkins Update Center for installation status."
