@@ -23,19 +23,13 @@ echo "CSRF crumb retrieved."
 
 echo "Generating API token..."
 
-# TOKEN_RESPONSE=$(curl -fsS -X POST \
-#     -H "Jenkins-Crumb:$JENKINS_CRUMB" \
-#     --cookie "$COOKIE_JAR" \
-#     -u "$JENKINS_USER" \
-#     "$JENKINS_URL/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken?newTokenName=plugin-installer")
-
 TOKEN_RESPONSE=$(curl -fsS -X POST \
     -H "Jenkins-Crumb:$JENKINS_CRUMB" \
     --cookie "$COOKIE_JAR" \
     -u "$JENKINS_USER" \
     "$JENKINS_URL/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken?newTokenName=plugin-installer")
 
-echo "API token generated."
+JENKINS_TOKEN=$(echo "$TOKEN_RESPONSE" | jq -er '.data.tokenValue')
 
 echo "API token generated."
 
