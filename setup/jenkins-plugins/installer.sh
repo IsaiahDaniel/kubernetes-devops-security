@@ -28,8 +28,6 @@ TOKEN_RESPONSE=$(curl -fsS -X POST \
     -u "$JENKINS_USER" \
     "$JENKINS_URL/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken?newTokenName=plugin-installer")
 
-JENKINS_TOKEN=$(echo "$TOKEN_RESPONSE" | jq -er '.data.tokenValue')
-
 echo "API token generated."
 
 echo "Installing plugins..."
