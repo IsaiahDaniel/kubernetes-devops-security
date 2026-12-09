@@ -62,7 +62,14 @@ kubectl get node -o wide
 
 
 echo ".........----------------#################._.-.-Java and MAVEN-.-._.#################----------------........."
-sudo apt install openjdk-11-jdk -y
+set -eo pipefail
+sudo apt-get update
+sudo apt-get install -y apt-transport-https gpg
+curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/adoptium.gpg > /dev/null
+. /etc/os-release
+echo "deb https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" | sudo tee /etc/apt/sources.list.d/adoptium.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y temurin-25-jdk
 java -version
 sudo apt install -y maven
 mvn -v
@@ -70,15 +77,16 @@ mvn -v
 
 
 echo ".........----------------#################._.-.-JENKINS-.-._.#################----------------........."
-wget -q -O - https://pkg.jenkins.io/debian-stable/jenkins.io.key | sudo apt-key add -
-sudo sh -c 'echo deb http://pkg.jenkins.io/debian-stable binary/ > /etc/apt/sources.list.d/jenkins.list'
-sudo apt update
-sudo apt install -y jenkins
-systemctl daemon-reload
-systemctl enable jenkins
-sudo systemctl start jenkins
-#sudo systemctl status jenkins
+sudo apt-get install -y docker.io fontconfig wget
+sudo systemctl enable --now docker
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo wget -q -O /etc/apt/keyrings/jenkins-keyring.asc https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/" | sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y jenkins
+sudo systemctl enable --now jenkins
+getent group docker > /dev/null
 sudo usermod -a -G docker jenkins
-echo "jenkins ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+sudo systemctl restart jenkins
 
 echo ".........----------------#################._.-.-COMPLETED-.-._.#################----------------........."
