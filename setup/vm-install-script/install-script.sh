@@ -1,92 +1,98 @@
 #!/bin/bash
-
-echo ".........----------------#################._.-.-INSTALL-.-._.#################----------------........."
-PS1='\[\e[01;36m\]\u\[\e[01;37m\]@\[\e[01;33m\]\H\[\e[01;37m\]:\[\e[01;32m\]\w\[\e[01;37m\]\$\[\033[0;37m\] '
-echo "PS1='\[\e[01;36m\]\u\[\e[01;37m\]@\[\e[01;33m\]\H\[\e[01;37m\]:\[\e[01;32m\]\w\[\e[01;37m\]\$\[\033[0;37m\] '" >> ~/.bashrc
-sed -i '1s/^/force_color_prompt=yes\n/' ~/.bashrc
-source ~/.bashrc
-
-apt-get autoremove -y  #removes the packages that are no longer needed
-apt-get update
-systemctl daemon-reload
-
-curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | apt-key add -
-cat <<EOF > /etc/apt/sources.list.d/kubernetes.list
-deb http://apt.kubernetes.io/ kubernetes-xenial main
-EOF
-
-KUBE_VERSION=1.20.0
-apt-get update
-apt-get install -y docker.io vim build-essential jq python3-pip kubelet=${KUBE_VERSION}-00 kubectl=${KUBE_VERSION}-00 kubernetes-cni=0.8.7-00 kubeadm=${KUBE_VERSION}-00
-pip3 install jc
-
-### UUID of VM 
-### comment below line if this Script is not executed on Cloud based VMs
-jc dmidecode | jq .[1].values.uuid -r
-
-cat > /etc/docker/daemon.json <<EOF
-{
-  "exec-opts": ["native.cgroupdriver=systemd"],
-  "log-driver": "json-file",
-  "storage-driver": "overlay2"
-}
-EOF
-mkdir -p /etc/systemd/system/docker.service.d
-
-systemctl daemon-reload
-systemctl restart docker
-systemctl enable docker
-systemctl enable kubelet
-systemctl start kubelet
-
-echo ".........----------------#################._.-.-KUBERNETES-.-._.#################----------------........."
-rm /root/.kube/config
-kubeadm reset -f
-
-# uncomment below line if your host doesnt have minimum requirement of 2 CPU
-# kubeadm init --kubernetes-version=${KUBE_VERSION} --ignore-preflight-errors=NumCPU --skip-token-print
-kubeadm init --kubernetes-version=${KUBE_VERSION} --skip-token-print
-
-mkdir -p ~/.kube
-sudo cp -i /etc/kubernetes/admin.conf ~/.kube/config
-
-kubectl apply -f https://github.com/weaveworks/weave/releases/download/v2.8.1/weave-daemonset-k8s.yaml
-
-sleep 60
-
-echo "untaint controlplane node"
-kubectl taint node $(kubectl get nodes -o=jsonpath='{.items[].metadata.name}') node.kubernetes.io/not-ready:NoSchedule-
-kubectl taint node $(kubectl get nodes -o=jsonpath='{.items[].metadata.name}') node-role.kubernetes.io/master:NoSchedule-
-kubectl get node -o wide
-
-
-
-echo ".........----------------#################._.-.-Java and MAVEN-.-._.#################----------------........."
 set -eo pipefail
-sudo apt-get update
-sudo apt-get install -y apt-transport-https gpg
-curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/adoptium.gpg > /dev/null
+
+echo ".........----------------#################._.-.-BASE SETUP & CONTAINERD-.-._.#################----------------........."
+rm -f /etc/apt/sources.list.d/kubernetes.list
+apt-get update
+apt-get install -y apt-transport-https ca-certificates curl gpg vim build-essential jq python3-pip containerd
+
+# Configure containerd with systemd cgroup driver
+mkdir -p /etc/containerd
+containerd config default > /etc/containerd/config.toml
+sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+systemctl restart containerd
+systemctl enable containerd
+
+# Kernel modules & sysctl required for Kubernetes networking
+cat <<EOF > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+modprobe overlay
+modprobe br_netfilter
+
+cat <<EOF > /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sysctl --system
+
+# Disable swap (required by kubelet)
+swapoff -a
+sed -i '/ swap / s/^/#/' /etc/fstab
+
+echo ".........----------------#################._.-.-KUBERNETES (v1.31)-.-._.#################----------------........."
+KUBE_MINOR=v1.31
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://pkgs.k8s.io/core:/stable:/${KUBE_MINOR}/deb/Release.key \
+  | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${KUBE_MINOR}/deb/ /" \
+  > /etc/apt/sources.list.d/kubernetes.list
+
+apt-get update
+apt-get install -y kubelet kubeadm kubectl
+apt-mark hold kubelet kubeadm kubectl
+systemctl enable --now kubelet
+
+kubeadm reset -f || true
+kubeadm init --pod-network-cidr=10.244.0.0/16 --skip-token-print
+
+# Configure kubeconfig for both root and your login user
+mkdir -p /root/.kube
+cp -f /etc/kubernetes/admin.conf /root/.kube/config
+
+if [ -n "${SUDO_USER:-}" ]; then
+  USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+  mkdir -p "$USER_HOME/.kube"
+  cp -f /etc/kubernetes/admin.conf "$USER_HOME/.kube/config"
+  chown -R "$SUDO_USER:$SUDO_USER" "$USER_HOME/.kube"
+fi
+
+# Install Flannel CNI plugin
+kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+
+# Untaint control-plane node so workloads can schedule on this single-node VM
+NODE_NAME=$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes -o jsonpath='{.items[0].metadata.name}')
+kubectl --kubeconfig=/etc/kubernetes/admin.conf taint nodes "$NODE_NAME" node-role.kubernetes.io/control-plane:NoSchedule- || true
+kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes -o wide
+
+echo ".........----------------#################._.-.-JAVA 21 & MAVEN-.-._.#################----------------........."
+curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public \
+  | gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/adoptium.gpg
 . /etc/os-release
-echo "deb https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" | sudo tee /etc/apt/sources.list.d/adoptium.list > /dev/null
-sudo apt-get update
-sudo apt-get install -y temurin-25-jdk
+echo "deb https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" \
+  > /etc/apt/sources.list.d/adoptium.list
+
+apt-get update
+apt-get install -y temurin-21-jdk maven
+update-java-alternatives -s temurin-21-jdk-amd64 || true
 java -version
-sudo apt install -y maven
 mvn -v
 
+echo ".........----------------#################._.-.-DOCKER & JENKINS-.-._.#################----------------........."
+apt-get install -y docker.io fontconfig wget
+systemctl enable --now docker
 
+curl -fsSL https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key \
+  -o /etc/apt/keyrings/jenkins-keyring.asc
+echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/" \
+  > /etc/apt/sources.list.d/jenkins.list
 
-echo ".........----------------#################._.-.-JENKINS-.-._.#################----------------........."
-sudo apt-get install -y docker.io fontconfig wget
-sudo systemctl enable --now docker
-sudo install -d -m 0755 /etc/apt/keyrings
-sudo wget -q -O /etc/apt/keyrings/jenkins-keyring.asc https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
-echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/" | sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
-sudo apt-get update
-sudo apt-get install -y jenkins
-sudo systemctl enable --now jenkins
-getent group docker > /dev/null
-sudo usermod -a -G docker jenkins
-sudo systemctl restart jenkins
+apt-get update
+apt-get install -y jenkins
+usermod -aG docker jenkins
+systemctl enable --now jenkins
+systemctl restart jenkins
 
 echo ".........----------------#################._.-.-COMPLETED-.-._.#################----------------........."
